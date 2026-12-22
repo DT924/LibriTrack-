@@ -1,0 +1,78 @@
+CREATE ROLE libritrack_app #para la base de datos predeterminada Postgres
+    WITH
+    LOGIN
+    PASSWORD 'CAMBIA_ESTA_CONTRASENA_SEGURA'
+    NOSUPERUSER
+    NOCREATEDB
+    NOCREATEROLE
+    NOREPLICATION
+    CONNECTION LIMIT 20; 
+
+    CREATE DATABASE libritrack_db
+    WITH
+    OWNER = libritrack_app
+    ENCODING = 'UTF8'
+    LC_COLLATE = 'es_CL.UTF-8'
+    LC_CTYPE = 'es_CL.UTF-8'
+    TEMPLATE = template0;
+
+    REVOKE CONNECT ON DATABASE libritrack_db FROM PUBLIC; #para asegurar que la base de datos sea privada
+GRANT CONNECT ON DATABASE libritrack_db TO libritrack_app;
+
+REVOKE ALL ON SCHEMA public FROM PUBLIC; #para esquemas y tablas
+GRANT USAGE ON SCHEMA public TO libritrack_app;
+
+CREATE TABLE lectores (
+    id_lector       SERIAL PRIMARY KEY,
+    rut             VARCHAR(12) NOT NULL UNIQUE,
+    nombre          VARCHAR(150) NOT NULL,
+    correo          VARCHAR(150) NOT NULL UNIQUE,
+    estado_cuenta   VARCHAR(20) NOT NULL DEFAULT 'ACTIVO'
+                    CHECK (estado_cuenta IN ('ACTIVO', 'SANCIONADO', 'INACTIVO')),
+    sancion_hasta   TIMESTAMPTZ NULL
+);
+
+CREATE TABLE libros
+id_libro          SERIAL PRIMARY KEY,
+    titulo            VARCHAR(200) NOT NULL,
+    autor             VARCHAR(150) NOT NULL,
+    stock_total       INTEGER NOT NULL CHECK (stock_total >= 0),
+    stock_disponible  INTEGER NOT NULL CHECK (stock_disponible >= 0 AND stock_disponible <= stock_total)
+);
+
+CREATE TABLE prestamos (
+    id_prestamo       SERIAL PRIMARY KEY,
+    id_lector         INTEGER NOT NULL REFERENCES lectores(id_lector) ON UPDATE CASCADE ON DELETE RESTRICT,
+    id_libro          INTEGER NOT NULL REFERENCES libros(id_libro) ON UPDATE CASCADE ON DELETE RESTRICT,
+    fecha_prestamo    TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    fecha_limite      TIMESTAMPTZ NOT NULL,
+    fecha_devolucion  TIMESTAMPTZ NULL,
+    estado            VARCHAR(20) NOT NULL DEFAULT 'ACTIVO'
+                      CHECK (estado IN ('ACTIVO', 'DEVUELTO', 'ATRASADO')),
+    CHECK (fecha_limite > fecha_prestamo),
+    CHECK (fecha_devolucion IS NULL OR fecha_devolucion >= fecha_prestamo)
+);
+
+CREATE TABLE sanciones (
+    id_sancion       SERIAL PRIMARY KEY,
+    id_prestamo      INTEGER NOT NULL UNIQUE REFERENCES prestamos(id_prestamo) ON UPDATE CASCADE ON DELETE RESTRICT,
+    dias_atraso      INTEGER NOT NULL CHECK (dias_atraso > 0),
+    dias_suspension  INTEGER NOT NULL CHECK (dias_suspension > 0),
+    fecha_inicio     TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+    fecha_fin        TIMESTAMPTZ NOT NULL,
+    CHECK (fecha_fin > fecha_inicio)
+);
+
+CREATE INDEX idx_prestamos_lector ON prestamos(id_lector);
+CREATE INDEX idx_prestamos_libro ON prestamos(id_libro);
+CREATE INDEX idx_prestamos_estado ON prestamos(estado);
+
+GRANT SELECT, INSERT, UPDATE ON ALL TABLES IN SCHEMA public TO libritrack_app;
+GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO libritrack_app; #para permisos en Python
+
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+    GRANT SELECT, INSERT, UPDATE ON TABLES TO libritrack_app;
+ALTER DEFAULT PRIVILEGES IN SCHEMA public
+    GRANT USAGE, SELECT ON SEQUENCES TO libritrack_app; #para asegurar los permisos 
+
+    #asegúrese de ejecutar solo una por una para evitar problemas y errores
