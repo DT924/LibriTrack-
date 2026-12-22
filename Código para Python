@@ -1,0 +1,36 @@
+pip install psycopg2-binary python-dotenv #para instalar su libería
+import os
+import psycopg2
+from dotenv import load_dotenv
+
+# Carga las variables definidas en el archivo .env
+load_dotenv()
+
+def obtener_conexion():
+    """Crea y retorna una conexión a PostgreSQL usando variables de entorno."""
+    return psycopg2.connect(
+        dbname=os.getenv("DB_NAME"),
+        user=os.getenv("DB_USER"),
+        password=os.getenv("DB_PASSWORD"),
+        host=os.getenv("DB_HOST", "localhost"),
+        port=os.getenv("DB_PORT", "5432")
+    )
+
+def probar_conexion():
+    conn = None
+    try:
+        conn = obtener_conexion()
+        with conn.cursor() as cur:
+            cur.execute("SELECT current_database(), current_user, NOW();")
+            bd, usuario, fecha_hora = cur.fetchone()
+            print(f"Conectado a: {bd} | Usuario: {usuario} | Fecha BD: {fecha_hora}")
+    except psycopg2.Error as e:
+        print(f"Error al conectar con la base de datos: {e}")
+    finally:
+        # Cierra siempre la conexión para evitar fugas
+        if conn is not None and not conn.closed:
+            conn.close()
+            print("Conexión cerrada correctamente.")
+
+if __name__ == "__main__":
+    probar_conexion()
