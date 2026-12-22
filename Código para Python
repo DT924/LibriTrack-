@@ -1,10 +1,14 @@
 pip install psycopg2-binary python-dotenv #para instalar su libería
 import os
+from datetime import datetime, timedelta, timezone
 import psycopg2
+from psycopg2 import sql
 from dotenv import load_dotenv
 
-# Carga las variables definidas en el archivo .env
 load_dotenv()
+
+TABLAS_PERMITIDAS = ("lectores", "libros", "prestamos", "sanciones")
+
 
 def obtener_conexion():
     """Crea y retorna una conexión a PostgreSQL usando variables de entorno."""
@@ -13,8 +17,31 @@ def obtener_conexion():
         user=os.getenv("DB_USER"),
         password=os.getenv("DB_PASSWORD"),
         host=os.getenv("DB_HOST", "localhost"),
-        port=os.getenv("DB_PORT", "5432")
+        port=os.getenv("DB_PORT", "5432"),
     )
+
+
+def imprimir_filas(headers, filas):
+    """Imprime resultados tabulares de forma legible en consola."""
+    if not filas:
+        print("No hay registros para mostrar.")
+        return
+
+    widths = [
+        max(len(str(h)), *(len(str(fila[i] if fila[i] is not None else "")) for fila in filas))
+        for i, h in enumerate(headers)
+    ]
+    sep = "+-" + "-+-".join("-" * w for w in widths) + "-+"
+    fmt = "| " + " | ".join(f"{{:<{w}}}" for w in widths) + " |"
+
+    print(sep)
+    print(fmt.format(*headers))
+    print(sep)
+    for fila in filas:
+        valores = ["" if v is None else str(v) for v in fila]
+        print(fmt.format(*valores))
+    print(sep)
+
 
 def probar_conexion():
     conn = None
@@ -27,10 +54,244 @@ def probar_conexion():
     except psycopg2.Error as e:
         print(f"Error al conectar con la base de datos: {e}")
     finally:
-        # Cierra siempre la conexión para evitar fugas
         if conn is not None and not conn.closed:
             conn.close()
             print("Conexión cerrada correctamente.")
 
+
+def ver_tabla(nombre_tabla):
+    if nombre_tabla not in TABLAS_PERMITIDAS:
+        print("Tabla no permitida.")
+        return
+
+    conn = None
+    try:
+        conn = obtener_conexion()
+        with conn.cursor() as cur:
+            query = sql.SQL("SELECT * FROM {} ORDER BY 1 DESC LIMIT 50;").format(
+                sql.Identifier(nombre_tabla)
+            )
+            cur.execute(query)
+            headers = [desc[0] for desc in cur.description]
+            filas = cur.fetchall()
+            print(f"\n--- Tabla: {nombre_tabla} (máx. 50 filas) ---")
+            imprimir_filas(headers, filas)
+    except psycopg2.Error as e:
+        print(f"Error al consultar '{nombre_tabla}': {e}")
+    finally:
+        if conn is not None and not conn.closed:
+            conn.close()
+
+
+def ver_sanciones_activas():
+    conn = None
+    try:
+        conn = obtener_conexion()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    s.id_sancion,
+                    l.rut,
+                    l.nombre,
+                    l.estado_cuenta,
+                    s.id_prestamo,
+                    s.dias_atraso,
+                    s.dias_suspension,
+                    s.fecha_inicio,
+                    s.fecha_fin
+                FROM sanciones s
+                JOIN prestamos p ON p.id_prestamo = s.id_prestamo
+                JOIN lectores l ON l.id_lector = p.id_lector
+                WHERE s.fecha_fin > NOW()
+                ORDER BY s.fecha_fin ASC;
+                """
+            )
+            headers = [desc[0] for desc in cur.description]
+            filas = cur.fetchall()
+            print("\n--- Sanciones activas ---")
+            imprimir_filas(headers, filas)
+    except psycopg2.Error as e:
+        print(f"Error al consultar sanciones: {e}")
+    finally:
+        if conn is not None and not conn.closed:
+            conn.close()
+
+
+def buscar_sanciones_por_rut():
+    rut = input("Ingresa el RUT del lector (ej. 12345678-9): ").strip()
+    if not rut:
+        print("RUT vacío.")
+        return
+
+    conn = None
+    try:
+        conn = obtener_conexion()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT
+                    l.rut,
+                    l.nombre,
+                    l.estado_cuenta,
+                    l.sancion_hasta,
+                    s.id_sancion,
+                    s.dias_atraso,
+                    s.dias_suspension,
+                    s.fecha_inicio,
+                    s.fecha_fin
+                FROM lectores l
+                LEFT JOIN prestamos p ON p.id_lector = l.id_lector
+                LEFT JOIN sanciones s ON s.id_prestamo = p.id_prestamo
+                WHERE l.rut = %s
+                ORDER BY s.fecha_inicio DESC NULLS LAST;
+                """,
+                (rut,),
+            )
+            headers = [desc[0] for desc in cur.description]
+            filas = cur.fetchall()
+            print(f"\n--- Historial/sanciones para RUT {rut} ---")
+            imprimir_filas(headers, filas)
+    except psycopg2.Error as e:
+        print(f"Error al buscar sanciones: {e}")
+    finally:
+        if conn is not None and not conn.closed:
+            conn.close()
+
+
+def registrar_devolucion_y_sancion():
+    """Registra devolución; si hay atraso, aplica sanción 3x1 en una transacción."""
+    try:
+        id_prestamo = int(input("ID del préstamo a devolver: ").strip())
+    except ValueError:
+        print("Debes ingresar un número entero.")
+        return
+
+    conn = None
+    try:
+        conn = obtener_conexion()
+        with conn.cursor() as cur:
+            cur.execute(
+                """
+                SELECT id_lector, id_libro, fecha_limite, estado
+                FROM prestamos
+                WHERE id_prestamo = %s
+                FOR UPDATE;
+                """,
+                (id_prestamo,),
+            )
+            prestamo = cur.fetchone()
+            if not prestamo:
+                print("Préstamo no encontrado.")
+                conn.rollback()
+                return
+
+            id_lector, id_libro, fecha_limite, estado = prestamo
+            if estado == "DEVUELTO":
+                print("Ese préstamo ya fue devuelto.")
+                conn.rollback()
+                return
+
+            ahora = datetime.now(timezone.utc)
+
+            cur.execute(
+                """
+                UPDATE prestamos
+                SET fecha_devolucion = %s, estado = 'DEVUELTO'
+                WHERE id_prestamo = %s;
+                """,
+                (ahora, id_prestamo),
+            )
+
+            cur.execute(
+                """
+                UPDATE libros
+                SET stock_disponible = LEAST(stock_total, stock_disponible + 1)
+                WHERE id_libro = %s;
+                """,
+                (id_libro,),
+            )
+
+            if ahora > fecha_limite:
+                segundos_atraso = (ahora - fecha_limite).total_seconds()
+                dias_atraso = max(1, int((segundos_atraso + 86399) // 86400))
+                dias_suspension = dias_atraso * 3
+                fecha_fin = ahora + timedelta(days=dias_suspension)
+
+                cur.execute(
+                    """
+                    INSERT INTO sanciones (
+                        id_prestamo, dias_atraso, dias_suspension, fecha_inicio, fecha_fin
+                    )
+                    VALUES (%s, %s, %s, %s, %s);
+                    """,
+                    (id_prestamo, dias_atraso, dias_suspension, ahora, fecha_fin),
+                )
+
+                cur.execute(
+                    """
+                    UPDATE lectores
+                    SET
+                        estado_cuenta = 'SANCIONADO',
+                        sancion_hasta = GREATEST(COALESCE(sancion_hasta, %s), %s)
+                    WHERE id_lector = %s;
+                    """,
+                    (fecha_fin, fecha_fin, id_lector),
+                )
+                print(
+                    f"Devolución registrada con atraso: {dias_atraso} día(s) -> "
+                    f"Sanción 3x1 de {dias_suspension} día(s) hasta {fecha_fin}."
+                )
+            else:
+                print("Devolución registrada a tiempo. Sin sanción.")
+
+            conn.commit()
+    except psycopg2.Error as e:
+        if conn is not None and not conn.closed:
+            conn.rollback()
+        print(f"Error al registrar devolución: {e}")
+    finally:
+        if conn is not None and not conn.closed:
+            conn.close()
+
+
+def menu():
+    while True:
+        print("\n=== LibriTrack - Consola Interactiva ===")
+        print("1. Probar conexión")
+        print("2. Ver tabla lectores")
+        print("3. Ver tabla libros")
+        print("4. Ver tabla prestamos")
+        print("5. Ver tabla sanciones")
+        print("6. Ver sanciones activas")
+        print("7. Buscar sanciones por RUT")
+        print("8. Registrar devolución y aplicar sanción 3x1")
+        print("0. Salir")
+
+        opcion = input("Elige una opción: ").strip()
+        if opcion == "1":
+            probar_conexion()
+        elif opcion == "2":
+            ver_tabla("lectores")
+        elif opcion == "3":
+            ver_tabla("libros")
+        elif opcion == "4":
+            ver_tabla("prestamos")
+        elif opcion == "5":
+            ver_tabla("sanciones")
+        elif opcion == "6":
+            ver_sanciones_activas()
+        elif opcion == "7":
+            buscar_sanciones_por_rut()
+        elif opcion == "8":
+            registrar_devolucion_y_sancion()
+        elif opcion == "0":
+            print("Saliendo...")
+            break
+        else:
+            print("Opción no válida.")
+
+
 if __name__ == "__main__":
-    probar_conexion()
+    menu()
+
